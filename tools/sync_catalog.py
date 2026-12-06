@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 
 BASE = "https://www.balikesirotobus.com.tr"
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,12 +26,26 @@ def fetch(url):
     for attempt in range(3):
         with _lock:
             wait = max(0, _next_request - time.monotonic())
-            _next_request = time.monotonic() + wait + 0.4
+            _next_request = time.monotonic() + wait + 3.0
         time.sleep(wait)
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "BalikesirOtobus-Catalog/1.0"})
             with urllib.request.urlopen(request, timeout=45) as response:
                 return response.read(8_000_000).decode("utf-8")
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                raise RuntimeError(f"Kaynak erisimi reddetti (HTTP {error.code}); toplama durduruldu") from error
+            if error.code == 429:
+                retry_after = error.headers.get("Retry-After", "60")
+                try: delay = max(60, min(300, int(retry_after)))
+                except ValueError: delay = 60
+                if attempt == 2: raise
+                print(f"HTTP 429: {delay} saniye bekleniyor", flush=True)
+                time.sleep(delay)
+            elif error.code >= 500 and attempt < 2:
+                time.sleep(10 * (attempt + 1))
+            else:
+                raise
         except Exception:
             if attempt == 2:
                 raise
@@ -157,7 +172,7 @@ def main():
     links = route_links(fetch(BASE + "/tum-hatlar"))
     routes, errors = {}, []
     print(f"{len(links)} hat indiriliyor…", flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         jobs = {pool.submit(download_route, item, cache_dir): item[0] for item in links.items()}
         for future in concurrent.futures.as_completed(jobs):
             url = jobs[future]
@@ -165,7 +180,11 @@ def main():
                 routes[url] = future.result()
             except Exception as error:
                 errors.append(url)
-                print(f"HATA: {url}: {type(error).__name__}", flush=True)
+                print(f"HATA: {url}: {type(error).__name__}: {error}", flush=True)
+                if isinstance(error, RuntimeError) and "erisimi reddetti" in str(error):
+                    for pending in jobs:
+                        pending.cancel()
+                    raise SystemExit(str(error))
             completed = len(routes) + len(errors)
             if completed % 20 == 0 or completed == len(links):
                 print(f"{completed}/{len(links)} · başarılı {len(routes)} · hatalı {len(errors)}", flush=True)
